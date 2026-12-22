@@ -59,6 +59,7 @@
 #include <string>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+#include "qx_panel.hpp"
 
 using namespace mt;
 
@@ -114,7 +115,7 @@ static const struct { const wchar_t* label; double Tune::*field; float min, max;
     // Labels stay at two words: longer ones crowd the row. Revs rows are a share of the rev limit.
     {L"Pop revs", &Tune::revs, 0.1f, 0.9f, REAL, POPS_},
     {L"LIMITER", &Tune::header, 0, 0, HEADER, POPS_},
-    {L"Limiter type", &Tune::spark, 0, 1, TOGGLE, POPS_},  // fuel cut or spark cut
+    {L"Spark cut limiter", &Tune::spark, 0, 1, TOGGLE, POPS_},  // off: fuel cut
     {L"ANTI-LAG", &Tune::header, 0, 0, HEADER, TURBO},
     {L"Anti-lag", &Tune::lag, 0, 1, TOGGLE, TURBO},
     {L"Anti-lag revs", &Tune::lagRevs, 0.1f, 0.9f, REAL, TURBO},
@@ -1895,6 +1896,7 @@ static void tickSmoke(uintptr_t v, uintptr_t engine, Car& car, const Tune& t, fl
             struct { uint64_t name; float rgba[4]; } color = {smokeColorName, {0, 0, 0, 1}};  // the game's own black
             api->process_event(nc, fSetColor, &color);
             setVar(nc, smokeRadiusName, (float)pipe.radius);
+            if (v == playerNow) MT_LOG("smoke: started at a pipe, amount %g, %.0f rpm", t.smoke, rpm);
         }
     double load = throttle < 0 ? 0 : throttle > 1 ? 1 : throttle;
     // The effect's lifetime is baked in, so it runs slowed: each puff lasts Lasts times as long.
@@ -2720,8 +2722,7 @@ static void showRow(int i, const Tune& t) {
     double v = t.*ROWS[i].field;
     wchar_t text[32];
     if (textRow(ROWS[i].kind)) { setText(panel.rows[i].value, L""); return; }
-    if (ROWS[i].field == &Tune::spark) swprintf_s(text, L"%s", v != 0 ? L"Spark cut" : L"Fuel cut");
-    else if (ROWS[i].kind == TOGGLE) swprintf_s(text, L"%s", v != 0 ? L"On" : L"Off");
+    if (ROWS[i].kind == TOGGLE) swprintf_s(text, L"%s", v != 0 ? L"On" : L"Off");
     else swprintf_s(text, stepOf(i) == 1 ? L"%.0f" : L"%.2f", toUi(i, t));
     setText(panel.rows[i].value, text);
 }
@@ -2777,6 +2778,13 @@ static void dynoSize(uintptr_t dyno, float height) {
     float m[4] = {0, 0, 0, height};  // FMargin: left, top, right (stretched: a margin), bottom (a height)
     unsigned char b[32] = {}; memcpy(b, m, sizeof m); api->process_event(slot, fOffs, b);
 }
+static void dynoLoad() {
+    if (!cDyno) {
+        cDyno = loadAsset(L"/Game/UI/InGame/Vehicle/EngineDynoGraphWidgetBP.EngineDynoGraphWidgetBP_C");
+        fDynoEngine = api->find_object("Function", "SetEngine", "DynoWidget");
+        MT_LOG("dyno sheet %s", cDyno && fDynoEngine ? "ready" : "not found -- no graph");
+    }
+}
 static void openRows(uintptr_t screen, uintptr_t box, const Tune& t, uintptr_t vehicle) {
     struct { int ret; } count = {0};
     api->process_event(box, fChildCount, &count);
@@ -2787,11 +2795,7 @@ static void openRows(uintptr_t screen, uintptr_t box, const Tune& t, uintptr_t v
         if (at.ret) { setVisible(at.ret, false); panel.hidden.push_back(at.ret); }
     }
     // the dyno sheet first, on top of the rows (the user, 11-22: "at the top ... way bigger")
-    if (!cDyno) {
-        cDyno = loadAsset(L"/Game/UI/InGame/Vehicle/EngineDynoGraphWidgetBP.EngineDynoGraphWidgetBP_C");
-        fDynoEngine = api->find_object("Function", "SetEngine", "DynoWidget");
-        MT_LOG("dyno sheet %s", cDyno && fDynoEngine ? "ready" : "not found -- no graph");
-    }
+    dynoLoad();
     panel.dyno = cDyno && fDynoEngine && engineHas(vehicle) ? create(screen, cDyno, box) : 0;
     dynoSize(panel.dyno, DYNO_HEIGHT);
     dynoDraw(vehicle);
@@ -2840,6 +2844,37 @@ static void closeRows() {
 // hear the horn: the engine's throttle and the pedal the exhaust model reads, both held open.
 static uintptr_t fSetThrottle, fSetStarter, fIgnitionOn;
 static bool revving;
+// 0.7.21 takes the throttle to 0 every frame while the garage locks the car's controls, so what the plugin sets never reaches
+// the engine. While H is held, the game's own setter (every write goes through it) gives this one engine full throttle.
+// {the engine, 1.0f} beside the stub; engine 0 = nobody. Sites that differ on another build: H works as it did before.
+static uintptr_t* revEngine; static uintptr_t revWant;
+static void revHook() {
+    static bool tried;
+    if (tried) return;
+    tried = true;
+    auto at = find_sig("F3 0F 5D 0D ?? ?? ?? ?? 0F 57 C0 F3 0F 5F C8 F3 0F 11 89 F0 02 00 00 C3");
+    uint8_t* stub = nullptr;
+    if (at.size() == 1)
+        for (uintptr_t q = (at[0] & ~(uintptr_t)0xFFFF) - 0x10000; at[0] - q < 0x70000000 && !stub; q -= 0x10000)
+            stub = (uint8_t*)VirtualAlloc((void*)q, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub) { MT_LOG("rev: the throttle setter was not found (%d) -- H may do nothing", (int)at.size()); return; }
+    uint8_t c[] = {
+        0x48, 0x3B, 0x0D, 0xF9, 0, 0, 0,        // cmp rcx,[stub+0x100]
+        0x75, 0x08,                             // jne +8
+        0xF3, 0x0F, 0x10, 0x0D, 0xF7, 0, 0, 0,  // movss xmm1,[stub+0x108]
+        0xF3, 0x0F, 0x5D, 0x0D, 0xEF, 0, 0, 0,  // minss xmm1,[stub+0x108]   (the original, against the same 1.0)
+        0xE9, 0, 0, 0, 0};                      // jmp back
+    int back = (int)(at[0] + 8 - ((uintptr_t)stub + sizeof c));
+    memcpy(c + sizeof c - 4, &back, 4);
+    memcpy(stub, c, sizeof c);
+    float one = 1; memcpy(stub + 0x108, &one, 4);
+    uint8_t j[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
+    int to = (int)((uintptr_t)stub - (at[0] + 5));
+    memcpy(j + 1, &to, 4);
+    if (!api->patch_bytes(at[0], j, sizeof j)) { MT_LOG("rev: patch refused -- H may do nothing"); return; }
+    revEngine = (uintptr_t*)(stub + 0x100);
+    MT_LOG("rev: H holds the throttle at the game's setter");
+}
 static void revWithH(uintptr_t vehicle, bool menuOpen) {
     if (!fSetThrottle) {
         fSetThrottle = api->find_object("Function", "SetThrottle", "MTEngineComponent");
@@ -2850,10 +2885,15 @@ static void revWithH(uintptr_t vehicle, bool menuOpen) {
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     bool want = menuOpen && vehicle && pid == GetCurrentProcessId() && (GetAsyncKeyState('H') & 0x8000);
+    if (want) revHook();
     if (!want && !revving) return;
     uintptr_t engine = vehicle ? get<uintptr_t>(vehicle + oEngine) : 0;
     if (!engine) { revving = false; return; }
     float open = want ? 1.0f : 0.0f;
+    if (want) revWant = engine;
+    static float top; float rpm = get<float>(engine + oHot + oRpm);
+    if (want) top = revving ? (std::max)(top, rpm) : rpm;
+    else MT_LOG("rev: H let go, it reached %.0f rpm", top);
     unsigned char q[0x10] = {0};
     memcpy(q, &open, 4);
     api->process_event(engine, fSetThrottle, q);
@@ -2863,6 +2903,128 @@ static void revWithH(uintptr_t vehicle, bool menuOpen) {
         api->process_event(engine, fSetStarter, on);
     }
     revving = want;
+}
+
+// ---- our own panel (12-22), opened by the same menu button: the dyno beside the tab's settings ----
+// [ECU] Panel=0 (or no panel in the paks): the rows in the game's own menu.
+static qx::Panel pn;
+static std::vector<int> pnTabs;  // the tabs this engine has, as places in TABS; the pipes come last but one
+static const struct { const wchar_t* name; double Tune::*field[5]; } TABS[] = {
+    {L"Engine", {&Tune::timing, &Tune::fuel, &Tune::cool, &Tune::boost}},
+    {L"Overrun", {&Tune::ovFuel, &Tune::ovRetard, &Tune::revs, &Tune::spark}},
+    {L"Anti-lag", {&Tune::lag, &Tune::lagRevs}},
+    {L"Exhaust", {&Tune::decat, &Tune::back, &Tune::wide, &Tune::twin, &Tune::gap}},
+    {L"Pipes", {}},
+    {L"Diesel", {&Tune::dpf, &Tune::smoke, &Tune::lasts}}};
+static const int T_PIPES = 4;
+static int rowOf(double Tune::*f) { for (int i = 0; i < NROWS; i++) if (ROWS[i].kind != HEADER && ROWS[i].field == f) return i; return -1; }
+static int ecuPos(int i, const Tune& t) { return (int)stepsTo(i, toUi(i, t), t); }
+static void ecuSay(qx::Row& r, const Tune& t) {
+    int i = r.id; double v = toUi(i, t); wchar_t x[32];
+    if (ROWS[i].field == &Tune::revs || ROWS[i].field == &Tune::lagRevs) swprintf_s(x, L"%.0f %%", v * 100);  // of the rev limit
+    else if (ROWS[i].field == &Tune::gap) swprintf_s(x, L"%.0f cm", v);
+    else if (ROWS[i].needs >= PIPE1) swprintf_s(x, L"%+.0f cm", v);
+    else swprintf_s(x, L"%.2f", v);
+    r.say(x);
+}
+static void ecuShow(const Tune& t) {
+    for (auto& c : pn.card) {
+        for (auto& r : c.row) { r.set(ecuPos(r.id, t)); ecuSay(r, t); }
+        for (auto& o : c.choice) o.set(t.*ROWS[o.id].field != 0);
+    }
+}
+static bool ecuAdd(qx::Card* c, int i, const wchar_t* label, const Tune& t) {
+    if (!c) return false;
+    if (ROWS[i].kind != TOGGLE) return pn.addRow(*c, i, label, (int)stepsTo(i, uiHigh(i, t), t), ecuPos(i, t));
+    c->choice.push_back(pn.makeSwitch(c->rows, i, label));
+    return true;
+}
+static bool ecuTab(int at, uintptr_t vehicle, const Tune& t) {
+    pn.lit(at); pn.clear();
+    panel.dyno = 0; panel.dynoAt = 0;  // went with the cards
+    int tab = pnTabs[at];
+    bool ok = true;
+    if (tab == T_PIPES) {
+        static const wchar_t* const NAME[4] = {L"Fires", L"Forward", L"Sideways", L"Up"};
+        for (int k = 0; k < 4; k++) {
+            int i = rowOf(PIPE_ON[k]);
+            if (i < 0 || !rowShown(vehicle, i)) continue;
+            qx::Card* c = pn.addBox((L"Pipe " + std::to_wstring(k + 1)).c_str(), 372);
+            for (int j = 0; j < 4; j++) ok = ok && ecuAdd(c, i + j, NAME[j], t);  // the on/off row, then X, Y, Z
+        }
+    } else {
+        dynoLoad();
+        if (qx::Card* d = cDyno && fDynoEngine ? pn.addBox(L"Dyno  |  hold H to rev", 760) : nullptr) {
+            panel.dyno = qx::make(pn.ctx, cDyno);
+            if (panel.dyno) { qx::add(d->rows, panel.dyno); dynoSize(panel.dyno, 440); dynoDraw(vehicle); }
+        }
+        qx::Card* c = pn.addBox(TABS[tab].name, 440);
+        for (auto f : TABS[tab].field) {
+            int i = f ? rowOf(f) : -1;
+            if (i >= 0 && rowShown(vehicle, i)) ok = ok && ecuAdd(c, i, ROWS[i].label, t);
+        }
+    }
+    ecuShow(t);
+    return ok;
+}
+static void ecuClose() {
+    if (!pn.w) return;
+    pn.close(alive(panel.screen));
+    panel.dyno = 0; panel.dynoAt = 0;
+}
+static bool ecuOpen(uintptr_t screen, uintptr_t box, const Tune& t, uintptr_t vehicle) {
+    const wchar_t *ini = L"ecu_tuning.ini", *sec = L"ECU";
+    if (!iniInt(ini, sec, L"Panel", 1) || !qx::load(loadAsset)) return false;
+    if (!pn.open(screen, L"ECU Tuning", qx::carName(vehicle).c_str(), qx::Panel::where(ini, sec))) return false;
+    qx::text(qx::part(pn.w, "ConfirmText"), L"Reset the whole tune to default? This can't be undone.");
+    qx::show(pn.resetAll.b, true);
+    pnTabs.clear();
+    for (int k = 0; k < (int)(sizeof TABS / sizeof *TABS); k++) {
+        bool any = k == T_PIPES && rowShown(vehicle, rowOf(PIPE_ON[0]));
+        for (auto f : TABS[k].field) any = any || (f && rowShown(vehicle, rowOf(f)));
+        if (any) { pnTabs.push_back(k); pn.addTab(TABS[k].name); }
+    }
+    if (pnTabs.empty() || !ecuTab(0, vehicle, t)) { ecuClose(); MT_LOG("panel: a card could not be made -- the menu rows are used"); return false; }
+    pn.hideMenu(box);
+    pn.put();
+    MT_LOG("panel: open, %d tabs, dyno %s", pn.tabs, panel.dyno ? "on" : "off");
+    return true;
+}
+static void ecuTick(int64_t id, uintptr_t vehicle, Tune& t, DWORD now) {
+    if (!pn.tick()) { ecuClose(); return; }
+    pn.remember(L"ecu_tuning.ini", L"ECU");
+    if (panel.dynoAt && (int)(now - panel.dynoAt) >= 0) { panel.dynoAt = 0; dynoDraw(vehicle); }
+    for (int k = 0; k < pn.tabs; k++)
+        if (pn.tab[k].up() && k != pn.at) { if (!ecuTab(k, vehicle, t)) ecuClose(); return; }
+    auto touched = [&] { t.own = true; panel.dirty = now; panel.dynoAt = now + 400; };  // the graph once the engine has the new trims
+    if (pn.sure()) {
+        t = base;  // saved as the defaults, not forgotten: the car then carries the reset to other players too
+        touched(); ecuShow(t);
+        MT_LOG("tune reset to default for vehicle %lld", (long long)id);
+        return;
+    }
+    for (auto& c : pn.card) {
+        for (auto& r : c.row) {
+            r.buttons(now, ecuPos(r.id, base));
+            int v = r.pos();
+            if (v == ecuPos(r.id, t)) continue;
+            t.*ROWS[r.id].field = fromUi(r.id, uiLow(r.id, t) + v * stepOf(r.id));
+            ecuSay(r, t); touched();
+        }
+        for (auto& o : c.choice) {
+            int h = o.hit();
+            if (h < 0 || h == o.on) continue;
+            t.*ROWS[o.id].field = h;
+            for (int k = 0; k < 4; k++)  // the last pipe that is on stays on
+                if (ROWS[o.id].field == PIPE_ON[k] && !h) {
+                    bool any = false;
+                    for (int j = 0; j < 4; j++) any = any || (j != k && t.*PIPE_ON[j] != 0 && rowShown(vehicle, o.id + (j - k) * 4));
+                    if (!any) t.*PIPE_ON[k] = 1;
+                }
+            o.set(t.*ROWS[o.id].field != 0); touched();
+            MT_LOG("panel: %ls is now %g", ROWS[o.id].label, t.*ROWS[o.id].field);
+        }
+    }
 }
 
 static void tickPanel(DWORD now) {
@@ -2884,6 +3046,7 @@ static void tickPanel(DWORD now) {
     }
     if (!screen) {  // left with the rows open: the menu must be back next time
         if (panel.open && alive(panel.screen)) closeRows();
+        ecuClose();
         return;
     }
     uintptr_t vehicle = get<uintptr_t>(screen + oVehicle);
@@ -2891,16 +3054,23 @@ static void tickPanel(DWORD now) {
     if (!id) { if (waits++ == 0) MT_LOG("menu %lu: waiting, the screen has no vehicle id yet", now); return; }
     if (isBoatVehicle(vehicle)) {  // no ECU tuning on a boat (the user, 2026-11-13): no button, rows closed if open
         if (panel.open && alive(panel.screen)) closeRows();
+        ecuClose();
         return;
     }
     if (panel.screen.ptr != screen) {
+        ecuClose();
         if (panel.dirty) saveTune(panel.id, tuneOf(panel.id));
         if (panel.open && alive(panel.screen)) closeRows();  // else they stay on the old screen beside new ones
         panel = {};
         panel.screen = {get<int>(screen + L().obj_index), screen};
     }
     Tune& t = tuneOf(id);
-    revWithH(vehicle, panel.open);
+    revWithH(vehicle, panel.open || pn.w);
+    if (pn.w) {
+        if (panel.id != id) { if (panel.dirty) { saveTune(panel.id, tuneOf(panel.id)); panel.dirty = 0; } ecuClose(); return; }  // another car on the same screen
+        ecuTick(id, vehicle, t, now);
+        return;
+    }
     if (panel.open) {
         if (childIndex(box, panel.rows[0].widget) < 0) {  // the game rebuilt the list and our rows with it
             panel.open = false; panel.button = 0; panel.reset = 0; panel.dyno = 0; panel.dynoAt = 0; panel.hidden.clear();
@@ -2958,7 +3128,7 @@ static void tickPanel(DWORD now) {
     }
     if (childIndex(box, panel.button) >= 0) {
         if (panel.labelFrames > 0) { panel.labelFrames--; labelBlocks(panel.button, L"ECU Tuning"); }
-        if (clicked(panel.inner, panel.buttonHeld)) { panel.id = id; openRows(screen, box, t, vehicle); }
+        if (clicked(panel.inner, panel.buttonHeld)) { panel.id = id; if (!ecuOpen(screen, box, t, vehicle)) openRows(screen, box, t, vehicle); }
         return;
     }
     // Only on the game's menu: on the wheel rows the first child is a W_Setting, not a button.
@@ -3212,7 +3382,9 @@ static void tick(void*) {
     tickClassic(now, dt);
     tickVoices(now);
     tickFired(now);
+    revWant = 0;
     tickPanel(now);
+    if (revEngine) *revEngine = revWant;  // 0 when H is up or the screen went, whatever way the panel left
     struct { uintptr_t context; int index; uintptr_t ret; } who = {0, 0, 0};
     static unsigned turn;
     unsigned place = 0;
