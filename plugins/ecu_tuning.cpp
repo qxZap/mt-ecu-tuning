@@ -59,7 +59,10 @@
 #include <string>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+#include "warm_load.hpp"
 #include "qx_panel.hpp"
+#include "rev_hold.hpp"
+#include "exhaust_model.hpp"
 
 using namespace mt;
 
@@ -84,7 +87,7 @@ struct Trim { float base, wrote; bool set; };
 struct Car { std::vector<Pipe> fire; int listed = 0; DWORD sockAt = 0; std::string sockSig; DWORD flutterAt = 0, ecuAt = 0, bangAt = 0, alsUntil = 0, liftAt = 0; bool lagging = false, host = false, pedalSeen = false, armed = false, throttleSeen = false, repSeen = false; double egt = 0.25, pipeFuel = 0, loss = 0, burn = 0, burnFor = 0, soak = 0; bool licked = false; double wall[5] = {650, 600, 560, 500, 450}, mouthK = 600, tipFuel = 0, tipO2 = 0.5; DWORD lastLight = 0, burnPause = 0, burnNext = 0; std::vector<DWORD> recent; float lastRatio = 0, guess = 0; DWORD seenAt = 0; Trim trim[14] = {}; Ref whine = {}, self = {}, voice[8] = {}; uintptr_t voiceSound[8] = {}; int nextVoice = 0; DWORD whineCheck = 0, whineAt = 0; int blower = -1; bool whineNear = false; float whineLevel = 0; float rpm = 0, fuel = 0, spool = 0; DWORD next = 0; bool read = false; DWORD readAgain = 0; std::string pipeSig; uintptr_t engine = 0; std::vector<Vec> wrote; std::vector<Pipe> pipes; std::vector<Slot> slots; std::vector<Ref> smokes; double specL = 0; int specCyl = 0; char specLay = 0; DWORD specAt = 0; double vis = 1, visLogged = 0; int turboStage = 0;
     double burnK = 0, tankLast = -1, learnDrop = 0, learnFlow = 0, learnT = 0; };  // flames burn real fuel (exhaust())
 struct FStr { const wchar_t* data; int num, max; };
-struct Tune { double on, pops, revs, volume, flames, length, size, dpf, smoke, lasts, spread, chance, bang, timing, fuel, boost, lag, lagRevs, flameRevs, cool, life, density, shape, twin, gap, p1, p2, p3, p4, x1, x2, x3, x4, y1, y2, y3, y4, z1, z2, z3, z4, ovFuel, ovRetard, spark, decat, wide, header, back; bool own; };
+struct Tune { double on, pops, revs, volume, flames, length, size, dpf, smoke, lasts, spread, chance, bang, timing, fuel, boost, lag, lagRevs, flameRevs, cool, life, density, shape, twin, gap, p1, p2, p3, p4, x1, x2, x3, x4, y1, y2, y3, y4, z1, z2, z3, z4, ovFuel, ovRetard, spark, decat, wide, header, back; bool own; double xLen = 1, xBore = 1, xTip = 1, xOpen = 1; };
 
 static const struct { const wchar_t* key; double Tune::*field; } KEYS[] = {
     {L"Enabled", &Tune::on}, {L"PopRate", &Tune::pops}, {L"MinRevs", &Tune::revs}, {L"PopVolume", &Tune::volume},
@@ -406,6 +409,40 @@ static void sendTune(uintptr_t car, const Tune& t) {
 }
 
 static Ref refOf(uintptr_t o);
+// With Exhaust Tuning in (2026-12-26, the user: "make the exhaust tuning also change the details about the flames"), the exhaust the
+// car carries (QXX0, QXX1) gives the back pressure, and its length, width, tips and muffler shape the flames; Back pressure and Wide
+// tips are not shown here. The cat stays here, and Exhaust Tuning asks for it (EcuTuneFor). No setup: this tune's own values.
+static std::string fittedPart(uintptr_t v, int slot);
+static bool exhaustHere() {
+    static int here = -1;
+    if (here < 0) here = GetModuleHandleW(L"mt_plugin_ExhaustTuning.dll") && !iniDisabled(L"exhaust_tuning.ini");
+    return here == 1;
+}
+static uint64_t carrierX[2];
+static void followExhaust(uintptr_t car, Tune& t) {
+    if (!exhaustHere() || oCustom < 0 || !carrierX[0] || &t == &base) return;
+    uintptr_t d = get<uintptr_t>(car + oCustom + cColors);
+    int n = get<int>(car + oCustom + cColors + 8), got = 0;
+    uint32_t w[2] = {0, 0};
+    for (int i = 0; d && i < n && i < 200; i++) {
+        uintptr_t e = d + (uintptr_t)i * cSize; uint64_t name = get<uint64_t>(e + cSlot);
+        for (int k = 0; k < 2; k++) if (name == carrierX[k]) { w[k] = get<uint32_t>(e + cColor) & 0xFFFFFF; got |= 1 << k; }
+    }
+    exh::Setup s;
+    if (got != 3 || !exh::unpack(w, s)) { t.xLen = t.xBore = t.xTip = t.xOpen = 1; return; }
+    exh::Engine e; int stage = 0, blower = 0;
+    uintptr_t c = get<uintptr_t>(car + oEngine);
+    e.turbo = c && oTurbo >= 0 && get<uint8_t>(c + oTurbo);
+    if (oParts >= 0 && partSize > 0) {
+        auto stageIn = [](const std::string& k) { size_t a = k.find("Stage"); return a != std::string::npos && a + 5 < k.size() && isdigit((unsigned char)k[a + 5]) ? k[a + 5] - '0' : 0; };
+        std::string intake = fittedPart(car, 5);
+        if (intake.find("upercharger") != std::string::npos) blower = (std::max)(1, stageIn(intake));
+        if (e.turbo) stage = stageIn(fittedPart(car, 7));
+    }
+    e.gas = exh::gasOf(e.turbo, stage, blower, t.boost);
+    exh::Flames f = exh::flames(s, e);
+    t.back = f.back; t.wide = 0; t.xLen = f.length; t.xBore = f.bore; t.xTip = f.tip; t.xOpen = f.open;
+}
 // A car's tune: your own as the panel holds it; anyone else's as the car carries it. A car that carries none (a
 // player without the plugin, traffic) is stock: [ECU] OthersStock=1, the default (2026-11-20, the user: a vanilla
 // player's diesel smoked like a machine on this PC, from this PC's own defaults, SmokeAmount=5). OthersStock=0 gives
@@ -419,11 +456,16 @@ static const Tune& tuneFor(uintptr_t v) {
     static std::map<uintptr_t, Carried> carried;
     if (carried.size() > 512) carried.clear();  // cars gone; a second's re-read refills it
     int64_t id = get<int64_t>(v + oId);
-    if (v == playerNow || oCustom < 0) return tuneOf(id);
     DWORD now = GetTickCount();
+    if (v == playerNow || oCustom < 0) {
+        static DWORD catAt; static uintptr_t catCar;
+        Tune& mine = tuneOf(id);
+        if (v != catCar || now - catAt > 1000) { catCar = v; catAt = now; followExhaust(v, mine); }
+        return mine;
+    }
     Carried& c = carried[v];
     Ref self = refOf(v);
-    if (c.self.index != self.index || !c.at || now - c.at > 1000) { c.at = now | 1; c.have = readTune(v, c.t); c.self = self; }
+    if (c.self.index != self.index || !c.at || now - c.at > 1000) { c.at = now | 1; c.have = readTune(v, c.t); c.self = self; if (c.have) followExhaust(v, c.t); }
     return c.have ? c.t : othersStock ? stockTune : tuneOf(id);
 }
 
@@ -1387,7 +1429,8 @@ static void flame(uintptr_t v, Car& car, int i, const Tune& t, double energy, do
     // thick, length how far it reaches, spread how wide the branches open, density how many.
     s.size = 1.05 * bigger * t.size * k.size * (1 + 0.25 * (s.rich > 0 ? s.rich : 0));
     s.reach = 0.75 * t.length / 0.04 * k.reach * (0.7 + 0.6 * energy) * car.vis;  // the engine's size reaches too (11-21: only the thickness had it)
-    s.spread = 0.7 * t.spread / 0.2 * (t.wide != 0 ? 1.4 : 1);  // wide tips fan it
+    s.spread = 0.7 * t.spread / 0.2 * (t.wide != 0 ? 1.4 : 1) * pow(t.xTip, 0.8);  // wide tips fan it
+    s.size *= pow(t.xTip, 0.3); s.reach *= pow(t.xTip, -0.35);  // the same gas through a wide tip is slower: shorter and fatter
     s.wobble = k.wobble;
     s.pace = k.pace;
     s.detail = (t.density - 0.25) / 2.75;
@@ -1551,7 +1594,8 @@ static void flameClassic(uintptr_t v, Car& car, int i, const Tune& t, double ene
     size_t pool = v == playerNow && !lowFx ? (size_t)ceil(14 * s.dense) : 3;
     if (s.sparks.size() < pool) s.sparks.resize(pool > 60 ? 60 : pool);
     s.style = style;
-    s.spread = 0.7 * 1.5 * t.spread * (style == 2 ? 1.8 : 1) * (1 - 0.25 * (t.timing - 0.5) * 2) * (t.wide != 0 ? 1.4 : 1);
+    s.spread = 0.7 * 1.5 * t.spread * (style == 2 ? 1.8 : 1) * (1 - 0.25 * (t.timing - 0.5) * 2) * (t.wide != 0 ? 1.4 : 1) * pow(t.xTip, 0.8);
+    s.size *= pow(t.xTip, 0.3);
     s.energy = energy;
     if (!s.on) {  // a new burst gets its own noise, so no two are alike
         s.swirl = roll() * 6.2831853;
@@ -1824,7 +1868,7 @@ static void fire(uintptr_t v, uintptr_t engine, Car& car, const Tune& t, const S
     // A free-flowing pipe lights the fuel inside and the fire has to travel out: the bang first,
     // its flame after. A restrictive one holds the gas back hot until it leaves all at once, the
     // bang and the flame together. The flame alone is an entry with no sound.
-    DWORD late = (DWORD)((1 - backOf(t)) * (bang ? 160 : 90));
+    DWORD late = (DWORD)((1 - backOf(t)) * (bang ? 160 : 90) * (0.4 + 0.6 * t.xLen));  // and a longer way to go
     if (seen && late > 5) fired.push_back({refOf(v), now + late, 0.0f, 1, 20000, k.flash, energy, ratio, heat, kind, shape, true, false});
     if (late > 5) seen = false;
     if (bang) {
@@ -2024,6 +2068,8 @@ static void queueFlutter(uintptr_t v, const Tune& t, double push, DWORD now) {
     if (key.empty()) { if (flutterLogged < 300) { flutterLogged++; MT_LOG("flutter: no turbo part fitted"); } return; }
     if (!flutterShot) {
         if (flutterTries >= 6) return;
+        static Warm w;
+        if (!warm(w, v, {dotted(L"/Game/Sounds/Vehicle/Intake/QX_Flutter_Shot"), dotted(L"/Game/Sounds/EngineSoundAttenuation")})) return;
         flutterTries++;
         const wchar_t* places[] = {L"/Game/Sounds/Vehicle/Intake/QX_Flutter_Shot.QX_Flutter_Shot"};
         int found = -1;
@@ -2142,6 +2188,8 @@ static void tickWhine(uintptr_t v, Car& car, float pedal, double ratio, uintptr_
         // whine, and asking is a blocking load so it stops. (The whine the user lived with from 11-03 to 11-07
         // and asked back: Teh's first and louder stages both read as cartoonish.)
         if (whineTries >= 3) return;
+        static Warm w;
+        if (!warm(w, v, {dotted(L"/Game/MoreTuning/Sounds/SW_QX_BlowerWhine"), dotted(L"/Game/Cars/Parts/Engine/Sound/hellcatv8/hellcathigh"), dotted(L"/Game/Sounds/EngineSoundAttenuation")})) return;
         whineTries++;
         whistle = loadAsset(L"/Game/MoreTuning/Sounds/SW_QX_BlowerWhine.SW_QX_BlowerWhine");
         whineIsOurs = whistle != 0;
@@ -2190,8 +2238,22 @@ static double oTurboSpeedRead(uintptr_t, double speed, bool turbo) { return turb
 static double clamp01(double x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
 static double above0(double x) { return x > 0 ? x : 0; }
 
-// A blocking load, so on a light or a burn and never while a world is loading.
-static bool flameAssets() {
+// Blocking loads, so asked for ahead (warm_load.hpp): the first pops of a session may pass without a flame.
+static bool flameAssets(uintptr_t v) {
+    static Warm w;
+    if (!w.done) {
+        std::vector<std::wstring> all = {dotted(L"/Game/ECUTuning/Flames/M_QX_Flame"), dotted(L"/Game/Cars/Parts/Engine/Sound/Backfire/SC_Backfire"), dotted(L"/Engine/BasicShapes/Cone"),
+            dotted(L"/Engine/BasicShapes/Sphere"), dotted(L"/Game/Cars/Materials/M_AttachmentLight"), dotted(L"/Game/Sounds/EngineSoundAttenuation"),
+            dotted(L"/Game/Sounds/Fireworks/FireworkBurst_01"), dotted(L"/Game/Sounds/Fireworks/FireworkBurst_02")};
+        if (ghostPath()) all.push_back(ghostPath());
+        for (int n = 0; n < 6; n++) {
+            all.push_back(dotted(L"/Game/Cars/Parts/Engine/Sound/Backfire/Backfire_0" + std::to_wstring(n + 1)));
+            std::wstring tongue = L"/Game/ECUTuning/Flames/SM_QX_Tongue_" + std::to_wstring(n);
+            all.push_back(dotted(tongue));
+            for (int k = 0; k < 3; k++) all.push_back(dotted(tongue + L"_" + std::to_wstring(k)));
+        }
+        if (!warm(w, v, all)) return false;
+    }
     if (!qxTried) {
         qxTried = true;
         qxMat = loadAsset(L"/Game/ECUTuning/Flames/M_QX_Flame.M_QX_Flame");
@@ -2233,11 +2295,11 @@ static bool flameAssets() {
 
 static void lightPipe(uintptr_t v, uintptr_t engine, Car& car, const Tune& t, double amount, double scale, double ratio, float pedal, double boost,
                       double lam, double retard, double advance, bool als, bool cut, DWORD now) {
-    if (!flameAssets()) return;
+    if (!flameAssets(v)) return;
     double size = amount / (0.04 * (scale > 0.3 ? scale : 0.3));  // 1 = a proper bang for this engine
     bool bang = size > 0.6;
     // Seen or only heard: a small pop burns inside the pipe, and a cat hides more of them.
-    double seenChance = bang ? 1 : clamp01((size - 0.08) * 1.6 * (0.5 + backOf(t))) * smooth(0.4, 0.8, car.egt);
+    double seenChance = bang ? 1 : clamp01((size - 0.08) * 1.6 * (0.5 + backOf(t)) * t.xOpen) * smooth(0.4, 0.8, car.egt);
     // A cat burns what reaches it: pops and crackles get through, flame does not, however big the shot.
     bool seen = t.decat != 0 && roll() < seenChance;
     // How hot it burnt: the pipe's heat, a lean mix and early timing hotter; rich and late cooler.
@@ -2257,7 +2319,7 @@ static void lightPipe(uintptr_t v, uintptr_t engine, Car& car, const Tune& t, do
     double score[6], total = 0;
     for (int k = 0; k < 6; k++) {
         const double* h = HOMES[k];
-        double odds = k == 4 ? (t.wide != 0 ? 3 : 0.35) : h[5];
+        double odds = k == 4 ? (t.wide != 0 || t.xTip > 1.3 ? 3 : 0.35) : h[5];
         double d = 1.2 * (st[0] - h[1]) * (st[0] - h[1]) + (st[1] - h[2]) * (st[1] - h[2]) + 0.8 * (st[2] - h[3]) * (st[2] - h[3]) + (st[3] - h[4]) * (st[3] - h[4]);
         double e = exp(-d / 0.08);
         score[k] = odds * e * e;
@@ -2309,9 +2371,11 @@ static void pipeHeat(Car& car, const Tune& t, double ratio, bool on, bool cut, b
     static const double TAKE[5] = {0.10, 0.12, 0.15, 0.18, 0.12}, LOSE[5] = {0.02, 0.03, 0.04, 0.06, 0.08};
     double bp = backOf(t), flow = 0.15 + 0.85 * ratio * (on ? 1 : 0.5), res = (1 / flow > 6 ? 6 : 1 / flow) * (0.6 + 0.8 * bp);
     if (on && !als) K += 100 * bp;  // pumping against it heats the gas
+    double skin = t.xLen * pow(t.xBore, -0.6);  // a long thin pipe takes more heat out of the gas behind the manifold, a short fat one lets it out hot
+    skin = skin < 0.3 ? 0.3 : skin > 2.5 ? 2.5 : skin;
     for (int i = 0; i < 5; i++) {
         double& wall = car.wall[i];
-        K = wall + (K - wall) * exp(-TAKE[i] * res);
+        K = wall + (K - wall) * exp(-TAKE[i] * res * (i ? skin : 1));
         bool cat = i == 2 && t.decat == 0;
         double lit = cat ? smooth(500, 620, wall) : smooth(820, 980, K);
         double b = (fuel < o2 ? fuel : o2) * lit * (cat ? 0.9 : clamp01(0.25 * res));
@@ -2454,7 +2518,8 @@ static void exhaust(uintptr_t v, uintptr_t engine, Car& car, const Tune& t, doub
     // past 60% of a bang's worth the rest goes out that way instead of building. The pipe fills on
     // a lift, when the revs drop and nothing eats the fuel: that is where pops and bangs come from.
     bool pulling = on && !atLimit;
-    double level = 0.035 * (scale > 0.3 ? scale : 0.3);
+    double holds = sqrt(t.xLen) * t.xBore;  // a bigger pipe holds more fuel before it goes: rarer bangs, and bigger
+    double level = 0.035 * (scale > 0.3 ? scale : 0.3) * (holds < 0.6 ? 0.6 : holds > 1.8 ? 1.8 : holds);
     if (pulling) {
         // Only fuel that reaches the tip, at a mouth hot enough to light it: a rich or late map, no
         // cat to eat it. And it does not hold: the gas speeds up and the mix leans as the engine
@@ -2480,7 +2545,7 @@ static void exhaust(uintptr_t v, uintptr_t engine, Car& car, const Tune& t, doub
     // 350 ms after the lift nothing pops, and the lick burns what there is.
     bool justLifted = lifted && car.liftAt && (int)(now - car.liftAt) < 350;
     if (on) car.licked = false;
-    if (justLifted && !car.licked && inView && base.flames != 0 && t.decat != 0 && car.mouthK > 820 && (car.tipFuel > 0.02 || car.pipeFuel > 0.002 || car.burn > 0.05) && flameAssets()) {
+    if (justLifted && !car.licked && inView && base.flames != 0 && t.decat != 0 && car.mouthK > 820 && (car.tipFuel > 0.02 || car.pipeFuel > 0.002 || car.burn > 0.05) && flameAssets(v)) {
         car.licked = true;
         if (!car.read) readPipes(v, engine, car);
         firePoints(car, t);
@@ -2507,7 +2572,7 @@ static void exhaust(uintptr_t v, uintptr_t engine, Car& car, const Tune& t, doub
         if (big) { car.burnPause = now + 450; car.burn *= 0.3; }  // a bang blows any flame still at the pipe out
     }
     // The burn itself: a jet of cones off every pipe, refreshed so it licks and grows.
-    if (inView && base.flames != 0 && t.decat != 0 && car.burn > 0.12 && (int)(now - car.burnPause) >= 0 && (int)(now - car.burnNext) >= 0 && flameAssets()) {
+    if (inView && base.flames != 0 && t.decat != 0 && car.burn > 0.12 && (int)(now - car.burnPause) >= 0 && (int)(now - car.burnNext) >= 0 && flameAssets(v)) {
         car.burnNext = now + 140;
         if (!car.read) readPipes(v, engine, car);
         firePoints(car, t);
@@ -2680,6 +2745,7 @@ static int childIndex(uintptr_t box, uintptr_t child) {
 // A row shows when the engine has what it needs, and socket rows only for sockets the car has.
 static int engineHas(uintptr_t vehicle);
 static bool rowShown(uintptr_t vehicle, int i) {
+    if ((ROWS[i].field == &Tune::back || ROWS[i].field == &Tune::wide) && exhaustHere()) return false;  // Exhaust Tuning's muffler, pipe and tips
     int needs = ROWS[i].needs;
     if (needs >= PIPE1) {
         uintptr_t engine = vehicle ? get<uintptr_t>(vehicle + oEngine) : 0;
@@ -2840,70 +2906,8 @@ static void closeRows() {
     panel.open = false;
 }
 
-// Hold H in the ECU rows to rev the engine and hear and see the tune, as the horn rows let you
-// hear the horn: the engine's throttle and the pedal the exhaust model reads, both held open.
-static uintptr_t fSetThrottle, fSetStarter, fIgnitionOn;
-static bool revving;
-// 0.7.21 takes the throttle to 0 every frame while the garage locks the car's controls, so what the plugin sets never reaches
-// the engine. While H is held, the game's own setter (every write goes through it) gives this one engine full throttle.
-// {the engine, 1.0f} beside the stub; engine 0 = nobody. Sites that differ on another build: H works as it did before.
-static uintptr_t* revEngine; static uintptr_t revWant;
-static void revHook() {
-    static bool tried;
-    if (tried) return;
-    tried = true;
-    auto at = find_sig("F3 0F 5D 0D ?? ?? ?? ?? 0F 57 C0 F3 0F 5F C8 F3 0F 11 89 F0 02 00 00 C3");
-    uint8_t* stub = nullptr;
-    if (at.size() == 1)
-        for (uintptr_t q = (at[0] & ~(uintptr_t)0xFFFF) - 0x10000; at[0] - q < 0x70000000 && !stub; q -= 0x10000)
-            stub = (uint8_t*)VirtualAlloc((void*)q, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!stub) { MT_LOG("rev: the throttle setter was not found (%d) -- H may do nothing", (int)at.size()); return; }
-    uint8_t c[] = {
-        0x48, 0x3B, 0x0D, 0xF9, 0, 0, 0,        // cmp rcx,[stub+0x100]
-        0x75, 0x08,                             // jne +8
-        0xF3, 0x0F, 0x10, 0x0D, 0xF7, 0, 0, 0,  // movss xmm1,[stub+0x108]
-        0xF3, 0x0F, 0x5D, 0x0D, 0xEF, 0, 0, 0,  // minss xmm1,[stub+0x108]   (the original, against the same 1.0)
-        0xE9, 0, 0, 0, 0};                      // jmp back
-    int back = (int)(at[0] + 8 - ((uintptr_t)stub + sizeof c));
-    memcpy(c + sizeof c - 4, &back, 4);
-    memcpy(stub, c, sizeof c);
-    float one = 1; memcpy(stub + 0x108, &one, 4);
-    uint8_t j[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
-    int to = (int)((uintptr_t)stub - (at[0] + 5));
-    memcpy(j + 1, &to, 4);
-    if (!api->patch_bytes(at[0], j, sizeof j)) { MT_LOG("rev: patch refused -- H may do nothing"); return; }
-    revEngine = (uintptr_t*)(stub + 0x100);
-    MT_LOG("rev: H holds the throttle at the game's setter");
-}
-static void revWithH(uintptr_t vehicle, bool menuOpen) {
-    if (!fSetThrottle) {
-        fSetThrottle = api->find_object("Function", "SetThrottle", "MTEngineComponent");
-        fSetStarter = api->find_object("Function", "SetStarterOn", "MTEngineComponent");
-        fIgnitionOn = api->find_object("Function", "IsIgnitionOn", "MTEngineComponent");
-        if (!fSetThrottle) return;
-    }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    bool want = menuOpen && vehicle && pid == GetCurrentProcessId() && (GetAsyncKeyState('H') & 0x8000);
-    if (want) revHook();
-    if (!want && !revving) return;
-    uintptr_t engine = vehicle ? get<uintptr_t>(vehicle + oEngine) : 0;
-    if (!engine) { revving = false; return; }
-    float open = want ? 1.0f : 0.0f;
-    if (want) revWant = engine;
-    static float top; float rpm = get<float>(engine + oHot + oRpm);
-    if (want) top = revving ? (std::max)(top, rpm) : rpm;
-    else MT_LOG("rev: H let go, it reached %.0f rpm", top);
-    unsigned char q[0x10] = {0};
-    memcpy(q, &open, 4);
-    api->process_event(engine, fSetThrottle, q);
-    if (oPedal >= 0) wr(vehicle + oPedal, &open, 4);
-    if (want && fIgnitionOn && fSetStarter && !flag(engine, fIgnitionOn)) {  // off: crank it first
-        unsigned char on[0x10] = {1};
-        api->process_event(engine, fSetStarter, on);
-    }
-    revving = want;
-}
+// Hold H in the ECU rows to rev the engine (rev_hold.hpp): the car on the open rows, 0 = nobody
+static uintptr_t revCar; static bool revOpen;
 
 // ---- our own panel (12-22), opened by the same menu button: the dyno beside the tab's settings ----
 // [ECU] Panel=0 (or no panel in the paks): the rows in the game's own menu.
@@ -3065,7 +3069,8 @@ static void tickPanel(DWORD now) {
         panel.screen = {get<int>(screen + L().obj_index), screen};
     }
     Tune& t = tuneOf(id);
-    revWithH(vehicle, panel.open || pn.w);
+    followExhaust(vehicle, t);
+    revCar = vehicle; revOpen = panel.open || pn.w;
     if (pn.w) {
         if (panel.id != id) { if (panel.dirty) { saveTune(panel.id, tuneOf(panel.id)); panel.dirty = 0; } ecuClose(); return; }  // another car on the same screen
         ecuTick(id, vehicle, t, now);
@@ -3356,6 +3361,7 @@ static void tick(void*) {
     lastTick = now;
     if (!smokeVelocityName) {
         for (int i = 0; i < CARRY; i++) { wchar_t n[8]; swprintf_s(n, L"QXE%d", i); carrierE[i] = nameOf(n); }
+        carrierX[0] = nameOf(L"QXX0"); carrierX[1] = nameOf(L"QXX1");
         lightColorName = nameOf(L"Light Color");
         lightPowerName = nameOf(L"LightIntensity");
         colorName = nameOf(L"Color");
@@ -3382,9 +3388,9 @@ static void tick(void*) {
     tickClassic(now, dt);
     tickVoices(now);
     tickFired(now);
-    revWant = 0;
+    revCar = 0; revOpen = false;
     tickPanel(now);
-    if (revEngine) *revEngine = revWant;  // 0 when H is up or the screen went, whatever way the panel left
+    revhold::tick(revCar, revOpen);  // lets go when the screen went, whatever way the panel left
     struct { uintptr_t context; int index; uintptr_t ret; } who = {0, 0, 0};
     static unsigned turn;
     unsigned place = 0;
@@ -3906,6 +3912,14 @@ static DWORD WINAPI run(LPVOID) {
     }
 }
 
+// For Exhaust Tuning, on the game thread: this car's cat and boost. 0: nothing of ours on it.
+extern "C" __declspec(dllexport) int EcuTuneFor(uintptr_t car, double* cat, double* boost) {
+    if (!car || oCustom < 0) return 0;
+    const Tune& t = tuneFor(car);
+    if (&t == &stockTune || t.on == 0) return 0;
+    *cat = t.decat == 0; *boost = t.boost;
+    return 1;
+}
 extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     if (!attach(a)) return 1;
     if (iniDisabled(L"ecu_tuning.ini")) return 0;

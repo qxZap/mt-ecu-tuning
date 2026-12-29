@@ -15,6 +15,7 @@ Plugin that adds an ECU Tuning section to the garage's Tuning screen, set per ve
 - **Turbo flutter** on lift from above half revs, on engines that rev to 4000 or more. Bigger turbos are louder.
 - **DPF delete** on diesels: an on/off switch, heavier and longer smoke.
 - **Supercharger whine** for supercharger intakes.
+- **With [Exhaust Tuning](https://github.com/qxZap/mt-exhaust-tuning)** installed, the exhaust you fitted shapes the flames. Hold H in the panel to rev the engine.
 
 Rows follow the engine fitted: electric cars get no section, and turbo, diesel and backfire rows only show where they apply.
 

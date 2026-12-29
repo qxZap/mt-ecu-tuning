@@ -114,14 +114,14 @@ struct Card {
         }
         turn(axis, -caster);
     }
-    uintptr_t img[2][13] = {};  // the parts drawing's images, looked up once each
+    uintptr_t img[2][NSEG + NDOT] = {};  // the parts drawing's images, looked up once each
     void parts(const Setup& s, const Setup& stock, bool above, Lit lit) {
         if (!view[above ? PARTSTOP : PARTS]) return;
         Parts p = layParts(s, stock, above, lit);
         auto image = [&](int i, const char* n) { uintptr_t& o = img[above][i]; if (!o) o = part(w, (std::string(n) + (above ? "T" : "F")).c_str()); return o; };
         auto ink = [](uintptr_t o, const float* c) { float t[4]; memcpy(t, c, sizeof t); api->process_event(o, fnImage, t); };
         auto at = [](uintptr_t slot, double x, double y) { XY to{x, y}; api->process_event(slot, fnPlace, &to); };
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < NSEG; i++) {
             const Seg& q = p.seg[i];
             uintptr_t o = image(i, q.name), slot = o ? get<uintptr_t>(o + oSlot) : 0;
             if (!slot) continue;
@@ -129,11 +129,11 @@ struct Card {
             if (!q.on) continue;
             at(slot, (q.x0 + q.x1) / 2, (q.y0 + q.y1) / 2);
             XY size{q.w, lengthOf(q)}; api->process_event(slot, fnBox, &size);
-            turn(o, tiltOf(q)); ink(o, q.lit ? P_LIT : i == 5 ? P_COIL : P_BAR);
+            turn(o, tiltOf(q)); ink(o, q.lit ? P_LIT : i == COIL ? P_COIL : P_BAR);
         }
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < NDOT; i++) {
             const Dot& q = p.dot[i];
-            uintptr_t o = image(6 + i, q.name), slot = o ? get<uintptr_t>(o + oSlot) : 0;
+            uintptr_t o = image(NSEG + i, q.name), slot = o ? get<uintptr_t>(o + oSlot) : 0;
             if (!slot) continue;
             show(o, q.on);
             if (!q.on) continue;
