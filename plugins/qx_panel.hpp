@@ -186,10 +186,10 @@ struct Panel {
         card.push_back(k);
         return &card.back();
     }
-    Choice makeChoice(uintptr_t to, int id, const wchar_t* label, const std::vector<const wchar_t*>& names, uintptr_t* first = nullptr) {
+    Choice makeChoice(uintptr_t to, int id, const wchar_t* label, const std::vector<const wchar_t*>& names, uintptr_t* first = nullptr, float above = 3) {
         uintptr_t c = make(ctx, cChoice), s = c ? add(to, c) : 0;
         Choice o; o.id = id;
-        float pad[4] = {0, 3, 0, 9};
+        float pad[4] = {0, above, 0, 9};
         if (s) api->process_event(s, fnPadV, pad);
         text(part(c, "Label"), label);
         for (int i = 0; i < 8 && i < (int)names.size(); i++) {

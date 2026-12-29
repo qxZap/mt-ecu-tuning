@@ -443,8 +443,8 @@ static bool enter(uintptr_t car) {  // false, with nothing made: no drawing in t
     if (size) api->process_event(size, qx::fnWidth, &width);
     qx::Card k; k.rows = pnOwn.rows; pn.card.push_back(k);
     std::vector<const wchar_t*> names[2]; for (int i = 0; i < exh::NPRESETS; i++) names[i >= exh::NSTREET].push_back(exh::PRESETS[i].name);
-    pnPreset[0] = pn.makeChoice(top, 0, L"Street", names[0]); pnPreset[1] = pn.makeChoice(top, 0, L"Race", names[1]);
-    pnPick = pn.makeChoice(top, 0, L"Part", std::vector<const wchar_t*>(TABS, TABS + exh::NTABS));
+    pnPreset[0] = pn.makeChoice(top, 0, L"Presets", names[0]); pnPreset[1] = pn.makeChoice(top, 0, L"", names[1]);
+    pnPick = pn.makeChoice(top, 0, L"Exhaust tuning:", std::vector<const wchar_t*>(TABS, TABS + exh::NTABS), nullptr, 28);
     for (int i = 0; i < exh::NBAR; i++) pnImg[i] = qx::part(pnDrawing, exh::BARS[i]);
     for (int i = 0; i < exh::NCURVE; i++) pnCurve[i] = qx::part(pnDrawing, ("C" + std::to_string(i)).c_str());
     for (int i = 0; i < exh::NTABS; i++) { pnNote[i] = qx::part(pnDrawing, exh::NOTES[i].name); pnSaid[i].clear(); }
