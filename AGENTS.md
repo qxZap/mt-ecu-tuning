@@ -1,7 +1,8 @@
 # AGENTS.md -- ECU Tuning
 
 A native Motor Town plugin: one DLL loaded by
-[Plugin Loader](https://github.com/qxZap/mt-plugin-loader). Source is `plugins/ecu_tuning.cpp`.
+[Plugin Loader](https://github.com/qxZap/mt-plugin-loader). Source is `plugins/ecu_tuning.cpp`;
+it includes the exhaust, `plugins/exhaust_part.hpp` (sound model and drawing: `exhaust_model.hpp`), in namespace `xpart`.
 `include/` is a copy of the loader's headers; refresh it from mt-plugin-loader when the
 api version changes.
 
@@ -27,6 +28,8 @@ folder is the check, so log what you need to see in game.
   renaming one, move the old file on start so players keep their settings.
 
 ## This plugin
+
+Exhausts are kept in `exhaust_tuning.ini` and on the car as the colours `QXX0` and `QXX1`; the names stay, or built exhausts are lost.
 
 Settings are per vehicle in `Binaries\Win64\plugins\ecu_tuning.ini`, `[Vehicle<id>]`, with defaults in
 `[ECU]`. A file value beats the code default, so changing a default means renaming its key.

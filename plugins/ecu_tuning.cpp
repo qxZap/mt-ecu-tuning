@@ -409,14 +409,14 @@ static void sendTune(uintptr_t car, const Tune& t) {
 }
 
 static Ref refOf(uintptr_t o);
-// With Exhaust Tuning in (2026-12-26, the user: "make the exhaust tuning also change the details about the flames"), the exhaust the
-// car carries (QXX0, QXX1) gives the back pressure, and its length, width, tips and muffler shape the flames; Back pressure and Wide
-// tips are not shown here. The cat stays here, and Exhaust Tuning asks for it (EcuTuneFor). No setup: this tune's own values.
+// The exhaust the car carries (QXX0, QXX1; exhaust_part.hpp) gives the back pressure, and its length, width, tips and muffler shape
+// the flames (2026-12-26, the user: "make the exhaust tuning also change the details about the flames"); Back pressure and Wide tips
+// are not shown then. No setup: this tune's own values.
 static std::string fittedPart(uintptr_t v, int slot);
-static bool exhaustHere() {
-    static int here = -1;
-    if (here < 0) here = GetModuleHandleW(L"mt_plugin_ExhaustTuning.dll") && !iniDisabled(L"exhaust_tuning.ini");
-    return here == 1;
+static volatile bool exhaustOn;  // set by exhaust_part.hpp once it runs
+static bool exhaustHere() {  // or the old separate plugin is still installed
+    static const bool old = GetModuleHandleW(L"mt_plugin_ExhaustTuning.dll") && !iniDisabled(L"exhaust_tuning.ini");
+    return exhaustOn || old;
 }
 static uint64_t carrierX[2];
 static void followExhaust(uintptr_t car, Tune& t) {
@@ -2744,8 +2744,9 @@ static int childIndex(uintptr_t box, uintptr_t child) {
 // 0 for anything that burns no petrol or diesel: an EV has no ECU map and no exhaust.
 // A row shows when the engine has what it needs, and socket rows only for sockets the car has.
 static int engineHas(uintptr_t vehicle);
+static qx::Panel pn;  // our own panel, further down
 static bool rowShown(uintptr_t vehicle, int i) {
-    if ((ROWS[i].field == &Tune::back || ROWS[i].field == &Tune::wide) && exhaustHere()) return false;  // Exhaust Tuning's muffler, pipe and tips
+    if ((ROWS[i].field == &Tune::back || ROWS[i].field == &Tune::wide) && pn.w && exhaustHere()) return false;  // the exhaust's muffler, pipe and tips; the plain rows have no exhaust parts
     int needs = ROWS[i].needs;
     if (needs >= PIPE1) {
         uintptr_t engine = vehicle ? get<uintptr_t>(vehicle + oEngine) : 0;
@@ -2911,7 +2912,6 @@ static uintptr_t revCar; static bool revOpen;
 
 // ---- our own panel (12-22), opened by the same menu button: the dyno beside the tab's settings ----
 // [ECU] Panel=0 (or no panel in the paks): the rows in the game's own menu.
-static qx::Panel pn;
 static std::vector<int> pnTabs;  // the tabs this engine has, as places in TABS; the pipes come last but one
 static const struct { const wchar_t* name; double Tune::*field[5]; } TABS[] = {
     {L"Engine", {&Tune::timing, &Tune::fuel, &Tune::cool, &Tune::boost}},
@@ -2920,7 +2920,7 @@ static const struct { const wchar_t* name; double Tune::*field[5]; } TABS[] = {
     {L"Exhaust", {&Tune::decat, &Tune::back, &Tune::wide, &Tune::twin, &Tune::gap}},
     {L"Pipes", {}},
     {L"Diesel", {&Tune::dpf, &Tune::smoke, &Tune::lasts}}};
-static const int T_PIPES = 4;
+static const int T_EXHAUST = 3, T_PIPES = 4;
 static int rowOf(double Tune::*f) { for (int i = 0; i < NROWS; i++) if (ROWS[i].kind != HEADER && ROWS[i].field == f) return i; return -1; }
 static int ecuPos(int i, const Tune& t) { return (int)stepsTo(i, toUi(i, t), t); }
 static void ecuSay(qx::Row& r, const Tune& t) {
@@ -2943,11 +2943,26 @@ static bool ecuAdd(qx::Card* c, int i, const wchar_t* label, const Tune& t) {
     c->choice.push_back(pn.makeSwitch(c->rows, i, label));
     return true;
 }
+static int ecuTuneFor(uintptr_t car, double* cat, double* boost);
+static void ecuExhaustRows(int part);
+namespace xpart {
+#include "exhaust_part.hpp"
+}
+// The tune's own rows on the Exhaust tab, with the part they belong to: the cat after the headers, twin tips with the tips.
+static void ecuExhaustRows(int part) {
+    const Tune& t = tuneOf(panel.id);
+    auto add = [&](double Tune::*f) { int i = rowOf(f); if (i >= 0 && rowShown(xpart::pnCar, i)) ecuAdd(&pn.card[1], i, ROWS[i].label, t); };
+    if (part == exh::T_HEADERS) add(&Tune::decat);
+    if (part == exh::T_TIPS) { add(&Tune::twin); add(&Tune::gap); }
+    ecuShow(t);
+}
 static bool ecuTab(int at, uintptr_t vehicle, const Tune& t) {
+    xpart::leave(true);
     pn.lit(at); pn.clear();
     panel.dyno = 0; panel.dynoAt = 0;  // went with the cards
     int tab = pnTabs[at];
     bool ok = true;
+    if (tab == T_EXHAUST && xpart::enter(vehicle)) return true;
     if (tab == T_PIPES) {
         static const wchar_t* const NAME[4] = {L"Fires", L"Forward", L"Sideways", L"Up"};
         for (int k = 0; k < 4; k++) {
@@ -2973,6 +2988,7 @@ static bool ecuTab(int at, uintptr_t vehicle, const Tune& t) {
 }
 static void ecuClose() {
     if (!pn.w) return;
+    xpart::leave(alive(panel.screen));
     pn.close(alive(panel.screen));
     panel.dyno = 0; panel.dynoAt = 0;
 }
@@ -2980,11 +2996,11 @@ static bool ecuOpen(uintptr_t screen, uintptr_t box, const Tune& t, uintptr_t ve
     const wchar_t *ini = L"ecu_tuning.ini", *sec = L"ECU";
     if (!iniInt(ini, sec, L"Panel", 1) || !qx::load(loadAsset)) return false;
     if (!pn.open(screen, L"ECU Tuning", qx::carName(vehicle).c_str(), qx::Panel::where(ini, sec))) return false;
-    qx::text(qx::part(pn.w, "ConfirmText"), L"Reset the whole tune to default? This can't be undone.");
+    qx::text(qx::part(pn.w, "ConfirmText"), L"Reset the whole tune and the exhaust to default? This can't be undone.");
     qx::show(pn.resetAll.b, true);
     pnTabs.clear();
     for (int k = 0; k < (int)(sizeof TABS / sizeof *TABS); k++) {
-        bool any = k == T_PIPES && rowShown(vehicle, rowOf(PIPE_ON[0]));
+        bool any = (k == T_PIPES && rowShown(vehicle, rowOf(PIPE_ON[0]))) || (k == T_EXHAUST && exhaustOn && xpart::canTune(vehicle));
         for (auto f : TABS[k].field) any = any || (f && rowShown(vehicle, rowOf(f)));
         if (any) { pnTabs.push_back(k); pn.addTab(TABS[k].name); }
     }
@@ -3003,10 +3019,11 @@ static void ecuTick(int64_t id, uintptr_t vehicle, Tune& t, DWORD now) {
     auto touched = [&] { t.own = true; panel.dirty = now; panel.dynoAt = now + 400; };  // the graph once the engine has the new trims
     if (pn.sure()) {
         t = base;  // saved as the defaults, not forgotten: the car then carries the reset to other players too
-        touched(); ecuShow(t);
+        touched(); xpart::reset(vehicle); ecuShow(t);
         MT_LOG("tune reset to default for vehicle %lld", (long long)id);
         return;
     }
+    if (xpart::pnCar && xpart::tickTab(now)) return;
     for (auto& c : pn.card) {
         for (auto& r : c.row) {
             r.buttons(now, ecuPos(r.id, base));
@@ -3912,8 +3929,8 @@ static DWORD WINAPI run(LPVOID) {
     }
 }
 
-// For Exhaust Tuning, on the game thread: this car's cat and boost. 0: nothing of ours on it.
-extern "C" __declspec(dllexport) int EcuTuneFor(uintptr_t car, double* cat, double* boost) {
+// For the exhaust, on the game thread: this car's cat and boost. 0: nothing of ours on it.
+static int ecuTuneFor(uintptr_t car, double* cat, double* boost) {
     if (!car || oCustom < 0) return 0;
     const Tune& t = tuneFor(car);
     if (&t == &stockTune || t.on == 0) return 0;
@@ -3924,5 +3941,6 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     if (!attach(a)) return 1;
     if (iniDisabled(L"ecu_tuning.ini")) return 0;
     CloseHandle(CreateThread(nullptr, 0, run, nullptr, 0, nullptr));
+    xpart::init();
     return 0;
 }
